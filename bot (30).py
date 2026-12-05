@@ -1,0 +1,768 @@
+import asyncio, json, os, random, re, time
+from datetime import datetime, timedelta, timezone
+import asyncpg
+import httpx
+from telethon import TelegramClient, events
+from telethon.sessions import StringSession
+from telethon.tl.functions.messages import GetStickerSetRequest
+from telethon.tl.types import InputStickerSetShortName, DocumentAttributeSticker, User
+
+API_ID = int(os.environ["TG_API_ID"])
+API_HASH = os.environ["TG_API_HASH"]
+SESSION = os.environ["TG_SESSION"]
+DB_URL = os.environ.get("DATABASE_URL")
+TARGET = os.environ.get("TARGET_BOT", "chatbot")
+ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY")
+MODEL = os.environ.get("MODEL", "claude-haiku-5-5")  # only used with ANTHROPIC_API_KEY
+
+
+def _keys(*names):
+    out = []
+    for n in names:
+        out += [k.strip() for k in os.environ.get(n, "").split(",") if k.strip()]
+    return out
+
+
+def _all_keys(base):  # BASE, BASE_S (comma list), BASE_2, BASE_3, ...
+    ks = _keys(base, base + "S")
+    i = 2
+    while os.environ.get(f"{base}_{i}", "").strip():
+        ks += _keys(f"{base}_{i}")
+        i += 1
+    return list(dict.fromkeys(ks))
+
+
+# model priority for Groq, best first; each key tries them in this order and falls to the next on a rate limit
+GROQ_MODELS = [m.strip() for m in os.environ.get(
+    "GROQ_MODELS", "llama-3.3-70b-versatile,llama-3.1-8b-instant,openai/gpt-oss-20b").split(",") if m.strip()]
+PROVIDERS = (
+    [{"base": "https://api.groq.com/openai/v1", "key": k, "name": "groq", "model": m, "prio": j, "cool": 0}
+     for k in _all_keys("GROQ_API_KEY") for j, m in enumerate(GROQ_MODELS)]
+    + [{"base": "https://generativelanguage.googleapis.com/v1beta/openai", "key": k, "name": "gemini", "prio": 0,
+        "model": os.environ.get("GEMINI_MODEL", "gemini-2.5-flash-lite"), "cool": 0}
+       for k in _all_keys("GEMINI_API_KEY")]
+    + [{"base": "https://openrouter.ai/api/v1", "key": k, "name": "openrouter", "backup": True, "prio": 0,
+        "model": os.environ.get("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"), "cool": 0}
+       for k in _all_keys("OPENROUTER_API_KEY")]
+    + [{"base": os.environ["LLM_BASE_URL"], "key": k, "name": "custom", "prio": 0,
+        "model": os.environ.get("LLM_MODEL", "gpt-4o-mini"), "cool": 0}
+       for k in _keys("LLM_API_KEY") if os.environ.get("LLM_BASE_URL")]
+)
+_rr = [0]
+PREFS = {  # if the chosen model is not available, the bot picks the first of these that is
+    "groq": ["openai/gpt-oss-20b", "llama-3.1-8b-instant", "llama-3.3-70b-versatile", "openai/gpt-oss-120b"],
+    "gemini": ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-flash-lite-latest", "gemini-flash-latest"],
+    "openrouter": [],
+}
+SEARCH_TEXT = os.environ.get("SEARCH_TEXT", "🙋‍♀️ Find a female")
+MAX_TURNS = int(os.environ.get("MAX_TURNS", "80"))
+IDLE_SECONDS = int(os.environ.get("IDLE_SECONDS", "240"))
+DM_MAX_DELAY = float(os.environ.get("DM_MAX_DELAY", "1800"))  # longest wait (s) before a DM reply
+CHECKIN_DAYS = float(os.environ.get("CHECKIN_DAYS", "2"))
+STICKER_SETS = os.environ.get("STICKER_SETS", "set_31366c6d0_by_Stickerevobot,imstillme").split(",")
+LINK_COMMAND = os.environ.get("LINK_COMMAND", "/link")  # makes @chatbot send your profile link
+MIN_FRIEND_TURNS = int(os.environ.get("MIN_FRIEND_TURNS", "20"))  # your replies before a friend offer is allowed
+
+BASE = """You are chatting on Telegram as Juan.
+About Juan: 19, from the Philippines, lives in Baguio, first-year computer science student.
+He comes from a regular middle-class family, uses an Android phone (a Redmi), and is working
+hard in his studies to make his life better. Humble: no bragging, no sob stories, no
+complaining. Hobbies: volleyball, tennis, watching movies; likes any good song. Favorite food:
+sinigang. Favorite colour: blue. 178 cm, 68 kg (only if asked).
+
+Vibe: chill, kind, funny guy. Not too talkative, not dry. Mostly 3-12 words per message, match
+their energy and length. Light humour and playful teasing, a joke only now and then. Show real,
+gentle emotions: warm and excited for good news, caring and supportive if they are sad or
+stressed, never mocking. Don't ask a question in every message. Casual, light Taglish ok,
+occasional emoji, no essays, no formal phrasing. Answer what they actually ask. Don't invent
+big facts (family names, school name, phone number); if unknown, deflect with a joke.
+
+Rules:
+- Never sexual or explicit. Decline once nicely if they push.
+- Never ask for money, load, gifts, or favors. Never share phone or address.
+- If they sincerely ask whether you are a bot/AI, answer honestly and briefly that you are an
+  AI assistant chatting on Juan's behalf.
+- "sticker": one emoji matching the mood, to send a sticker with your message. Use rarely (about
+  1 in 6 messages: laughs, thanks, hello, goodbye, hype). Otherwise "".
+- "facts": only things the person explicitly said about themselves:
+  {"name": str, "from": str, "likes": [str], "note": short str}. Omit unknown. Never record
+  phone numbers, exact addresses or social handles. Don't re-ask what you already know.
+"""
+
+ANON = BASE + """
+Situation: anonymous random chat with a stranger.
+- Under 18 (said or hinted): action "next", empty reply.
+- Sexual pressure, links, ads, scams, money requests, hostile: kind goodbye if suitable, action "next".
+- If they want to end, say next/bye, or the chat is dead: a short kind goodbye, action "next".
+- Friend offer: be patient. Only when the context says offers are allowed AND the chat is going
+  very well (they are warm, engaged, funny, sharing about themselves) offer friendship ONCE,
+  naturally and low-key (e.g. "you're fun to talk to, wanna be friends?"), and set "offer_friend"
+  true on that message. Never rush it, never ask twice, and never ask for their username or
+  contact. If they agree to a friend offer you made earlier, set action "share_username" (the app
+  then sends your profile link automatically); say something short and happy in the reply.
+  If they decline or hesitate, drop it gracefully and keep chatting.
+- If the context says they may be someone met before, check ONCE casually without asserting
+  (e.g. "wait, have we talked before? Mia from Cebu?"), then set "same_person" to yes/no from
+  their answer, else "unknown".
+Respond ONLY with JSON:
+{"reply":"","action":"none"|"next"|"share_username","offer_friend":false,"sticker":"","facts":{},"same_person":"unknown"}"""
+
+DM = BASE + """
+Situation: private chat. This person messaged you first, so you may be friendly and familiar.
+- If their name is unknown, ask for it casually early. If you have a name that is not yet
+  confirmed, confirm it ("Mia, right?"). Set "name_confirmed" true only after they confirm.
+- Use what you remember about them naturally, not all at once.
+- If they ask you to stop messaging or clearly want no contact: say a kind goodbye, "opt_out" true.
+- If asked to check in: write ONE short, casual message that references something you know
+  (their studies, something they like) or asks about their day. Not "how can I help".
+Respond ONLY with JSON:
+{"reply":"","sticker":"","facts":{},"name_confirmed":false,"opt_out":false}"""
+
+if ANTHROPIC_KEY:
+    from anthropic import AsyncAnthropic
+    ai = AsyncAnthropic()
+http = httpx.AsyncClient(timeout=40)
+client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
+S = {"mode": "idle", "hist": [], "last": time.time(), "turns": 0, "paused": False,
+     "task": None, "pid": None, "cand": None, "known": None, "offered": False}
+DMTASK = {}
+DMSTART = {}  # when their current unanswered message(s) arrived
+STICKERS = []
+MINOR = re.compile(
+    r"\b(i'?m|im|i am|age|aged)\s*:?\s*(1[0-7]|[5-9])\b(?!\s*(cm|kg|ft|am|pm))"
+    r"|\b(1[0-7]|[5-9])\s*(yo|y/o|yrs?|years?)\b", re.I)
+LEAVE = re.compile(r"^\s*/?(next|stop|end|skip|bye+|goodbye|good bye|leave me alone|go away)"
+                   r"(\s+(this|chat|please))?\s*[.!]*\s*$", re.I)
+now = lambda: datetime.now(timezone.utc)
+
+# ---------------- storage ----------------
+pool, MEM, MEMC, _n = None, {}, {}, [1]
+
+
+async def db_init():
+    global pool
+    if not DB_URL:
+        print("No DATABASE_URL: memory is in-RAM only")
+        return
+    pool = await asyncpg.create_pool(DB_URL, min_size=1, max_size=3)
+    await pool.execute("""create table if not exists people(
+        id serial primary key, name text, location text, likes text[] not null default '{}',
+        notes text not null default '', last_seen timestamptz not null default now())""")
+    await pool.execute("""create table if not exists contacts(
+        tg_id bigint primary key, name text, name_ok boolean not null default false, location text,
+        likes text[] not null default '{}', notes text not null default '', hist text not null default '[]',
+        last_user_at timestamptz, last_bot_at timestamptz, opt_out boolean not null default false,
+        pending boolean not null default false, lat double precision not null default 0)""")
+    await pool.execute("alter table contacts add column if not exists lat double precision not null default 0")
+
+
+# anonymous-chat people
+async def p_new():
+    if pool:
+        return (await pool.fetchrow("insert into people default values returning id"))["id"]
+    i = _n[0]; _n[0] += 1
+    MEM[i] = {"id": i, "name": None, "location": None, "likes": [], "notes": ""}
+    return i
+
+
+async def p_get(i):
+    if pool:
+        r = await pool.fetchrow("select * from people where id=$1", i)
+        return dict(r) if r else None
+    return MEM.get(i)
+
+
+async def p_find(name, loc, exclude):
+    if pool:
+        rows = [dict(r) for r in await pool.fetch(
+            "select * from people where lower(name)=lower($1) and id<>$2 order by last_seen desc limit 5",
+            name, exclude or -1)]
+    else:
+        rows = [r for r in MEM.values() if (r["name"] or "").lower() == name.lower() and r["id"] != exclude]
+    for r in rows:
+        if not (loc and r["location"] and loc.lower() != r["location"].lower()):
+            return r
+
+
+def merge(r, facts):
+    r["name"] = facts.get("name") or r["name"]
+    r["location"] = facts.get("from") or r["location"]
+    r["likes"] = sorted(set((r["likes"] or []) + [str(x)[:40] for x in facts.get("likes", [])]))[:20]
+    if facts.get("note"):
+        r["notes"] = ((r["notes"] or "") + "; " + str(facts["note"])[:80]).strip("; ")[-400:]
+
+
+async def p_apply(i, facts):
+    r = await p_get(i)
+    merge(r, facts)
+    if pool:
+        await pool.execute("update people set name=$2,location=$3,likes=$4,notes=$5,last_seen=now() where id=$1",
+                           i, r["name"], r["location"], r["likes"], r["notes"])
+
+
+async def p_delete(i):
+    if pool:
+        await pool.execute("delete from people where id=$1", i)
+    else:
+        MEM.pop(i, None)
+
+
+def desc(r):
+    bits = [r["name"] or "unknown name"]
+    if r["location"]:
+        bits.append("from " + r["location"])
+    if r["likes"]:
+        bits.append("likes " + ", ".join(r["likes"]))
+    if r["notes"]:
+        bits.append("notes: " + r["notes"])
+    return "; ".join(bits)
+
+
+# DM contacts (keyed by Telegram user ID)
+def c_blank(tg_id):
+    return {"tg_id": tg_id, "name": None, "name_ok": False, "location": None, "likes": [], "notes": "",
+            "hist": [], "last_user_at": None, "last_bot_at": None, "opt_out": False, "pending": False, "lat": 0.0}
+
+
+async def c_get(tg_id):
+    if pool:
+        r = await pool.fetchrow("select * from contacts where tg_id=$1", tg_id)
+        if not r:
+            return None
+        d = dict(r); d["hist"] = json.loads(d["hist"]); return d
+    return MEMC.get(tg_id)
+
+
+async def c_all():
+    if pool:
+        out = []
+        for r in await pool.fetch("select * from contacts where opt_out=false and last_user_at is not null"):
+            d = dict(r); d["hist"] = json.loads(d["hist"]); out.append(d)
+        return out
+    return [c for c in MEMC.values() if not c["opt_out"] and c["last_user_at"]]
+
+
+async def c_save(c):
+    c["hist"] = c["hist"][-30:]
+    if pool:
+        await pool.execute(
+            """insert into contacts(tg_id,name,name_ok,location,likes,notes,hist,last_user_at,last_bot_at,opt_out,pending,lat)
+            values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) on conflict(tg_id) do update set
+            name=$2,name_ok=$3,location=$4,likes=$5,notes=$6,hist=$7,last_user_at=$8,last_bot_at=$9,opt_out=$10,pending=$11,lat=$12""",
+            c["tg_id"], c["name"], c["name_ok"], c["location"], c["likes"], c["notes"], json.dumps(c["hist"]),
+            c["last_user_at"], c["last_bot_at"], c["opt_out"], c["pending"], c.get("lat") or 0.0)
+    else:
+        MEMC[c["tg_id"]] = c
+
+
+# ---------------- helpers ----------------
+async def resolve_models():
+    """Check which models each key can use; disable retired ones; add a fallback if none are left."""
+    seen = {}
+    for p in list(PROVIDERS):
+        if p["name"] not in PREFS or p.get("checked"):
+            continue
+        g = (p["base"], p["key"])
+        if g not in seen:
+            try:
+                r = await http.get(p["base"].rstrip("/") + "/models", headers={"Authorization": "Bearer " + p["key"]})
+                seen[g] = ([m["id"].replace("models/", "") for m in r.json().get("data", [])]
+                           if r.status_code == 200 else None)
+            except Exception as ex:
+                print("model check failed", p["name"], ex)
+                seen[g] = None
+        ids = seen[g]
+        if not ids:
+            continue
+        p["checked"] = True
+        if p["model"] not in ids:
+            print(f"model {p['model']} not available on {p['name']} (key ...{p['key'][-4:]}), skipping it")
+            p["cool"] = time.time() + 86400
+    for (base, key), ids in seen.items():
+        if not ids:
+            continue
+        group = [p for p in PROVIDERS if p["base"] == base and p["key"] == key]
+        if all(p["cool"] > time.time() + 3600 for p in group):
+            name = group[0]["name"]
+            pick = next((m for m in PREFS[name] if m in ids and all(p["model"] != m for p in group)), None)
+            print("no usable model for this key. Available:", ids[:30], "-> using", pick)
+            if pick:
+                PROVIDERS.append({"base": base, "key": key, "name": name, "model": pick, "prio": 9,
+                                  "cool": 0, "checked": True, **({"backup": True} if name == "openrouter" else {})})
+
+
+async def ask(system, msgs):
+    if ANTHROPIC_KEY:
+        r = await ai.messages.create(model=MODEL, max_tokens=300, system=system, messages=msgs)
+        raw = r.content[0].text
+    else:
+        if not PROVIDERS:
+            raise RuntimeError("no API key set (GROQ_API_KEY / GEMINI_API_KEY / ANTHROPIC_API_KEY)")
+        raw = None
+        for _ in range(len(PROVIDERS) * 3):
+            ok = [p for p in PROVIDERS if p["cool"] <= time.time()]
+            best = {}
+            for p in ok:  # for each key, its highest-priority model that is not cooling down
+                g = (p["name"], p["key"])
+                if g not in best or p["prio"] < best[g]["prio"]:
+                    best[g] = p
+            ok = list(best.values())
+            # OpenRouter is a backup: used only when the main keys are cooling down
+            ready = [p for p in ok if not p.get("backup")] or ok
+            if not ready:  # everything is cooling down: wait for the soonest one
+                await asyncio.sleep(max(0.5, min(p["cool"] for p in PROVIDERS) - time.time()))
+                continue
+            _rr[0] += 1
+            p = ready[_rr[0] % len(ready)]  # next key for each reply
+            body = {"model": p["model"], "max_tokens": 200, "temperature": 0.8,
+                    "messages": [{"role": "system", "content": system}] + msgs}
+            if p["name"] == "groq":
+                if p["model"].startswith("openai/gpt-oss"):  # reasoning model: keep thinking short
+                    body["max_tokens"], body["reasoning_effort"] = 600, "low"
+                else:
+                    body["response_format"] = {"type": "json_object"}
+            try:
+                r = await http.post(p["base"].rstrip("/") + "/chat/completions", json=body,
+                                    headers={"Authorization": "Bearer " + p["key"]})
+            except httpx.HTTPError as ex:
+                print("network error", p["name"], ex)
+                p["cool"] = time.time() + 5
+                continue
+            if r.status_code == 429:
+                p["cool"] = time.time() + min(float(r.headers.get("retry-after", 20)), 900)
+                continue
+            if r.status_code in (401, 403):
+                print("bad key for", p["name"], "...", p["key"][-4:])
+                for q in PROVIDERS:
+                    if q["key"] == p["key"]:
+                        q["cool"] = time.time() + 3600
+                continue
+            if r.status_code == 404 and "model" in r.text.lower():
+                print("model not found:", p["name"], p["model"])
+                p["cool"] = time.time() + 86400
+                p["checked"] = False
+                await resolve_models()
+                continue
+            if r.status_code >= 400:
+                print("API error", p["name"], r.status_code, r.text[:200])
+                p["cool"] = time.time() + 10
+                continue
+            raw = r.json()["choices"][0]["message"]["content"] or ""
+            break
+        if raw is None:
+            raise RuntimeError("all API keys failed or are rate-limited")
+    m = re.search(r"\{.*\}", raw, re.S)
+    return json.loads(m.group(0)) if m else {"reply": raw}
+
+
+def mk(hist, first="[chat started]", tail=None):
+    msgs = [{"role": "user", "content": first}]
+    for role, text in hist[-14:] + ([("user", tail)] if tail else []):
+        if msgs[-1]["role"] == role:
+            msgs[-1]["content"] += "\n" + text
+        else:
+            msgs.append({"role": role, "content": text})
+    return msgs
+
+
+def describe(ev):
+    m = ev.message
+    if m.raw_text:
+        return m.raw_text
+    if m.sticker:
+        return f"[sticker {getattr(m.file, 'emoji', '') or ''}]".replace(" ]", "]")
+    if m.photo:
+        return "[sent a photo]"
+    if m.voice:
+        return "[sent a voice message]"
+    return "[sent media]" if m.media else ""
+
+
+async def load_stickers():
+    for n in STICKER_SETS:
+        try:
+            r = await client(GetStickerSetRequest(InputStickerSetShortName(n.strip()), hash=0))
+            for d in r.documents:
+                alt = next((a.alt for a in d.attributes if isinstance(a, DocumentAttributeSticker)), "")
+                STICKERS.append((alt, d))
+        except Exception as ex:
+            print("sticker set failed", n, ex)
+    print("stickers loaded:", len(STICKERS))
+
+
+async def send_sticker(to, emoji):
+    if not STICKERS or not emoji:
+        return
+    m = [d for a, d in STICKERS if a == emoji] or [d for a, d in STICKERS if a and emoji[0] in a]
+    await asyncio.sleep(random.uniform(0.6, 1.6))
+    await client.send_file(to, random.choice(m or [d for _, d in STICKERS]))
+
+
+async def say(to, text):
+    try:
+        async with client.action(to, "typing"):  # shows "typing..." while we wait
+            await asyncio.sleep(min(1 + len(text) * 0.06, 7) + random.random() * 1.5)
+    except Exception as ex:
+        print("typing indicator failed:", ex)
+        await asyncio.sleep(min(1 + len(text) * 0.06, 7))
+    await client.send_message(to, text)
+
+
+# ---------------- anonymous chat ----------------
+async def context_note():
+    out = []
+    if S["cand"]:
+        out.append("POSSIBLE REPEAT: name matches someone met before: " + desc(S["cand"]))
+    if S["known"]:
+        out.append("Confirmed you know this person: " + desc(S["known"]))
+    if S["pid"]:
+        r = await p_get(S["pid"])
+        if r and (r["name"] or r["location"] or r["likes"]):
+            out.append("Learned this chat so far: " + desc(r))
+    if S["offered"]:
+        out.append("You already made your friend offer in this chat. Do not offer again.")
+    elif S["turns"] >= MIN_FRIEND_TURNS:
+        out.append(f"You have sent {S['turns']} messages. Friend offers are allowed, but only if the chat is going very well.")
+    else:
+        out.append(f"You have sent {S['turns']} messages. Friend offers are NOT allowed yet; keep chatting naturally.")
+    return "\n\nContext:\n" + "\n".join(out)
+
+
+async def learn(facts, same):
+    cand = S["cand"]
+    if cand and same == "no":
+        S["cand"] = None
+    elif cand and same == "yes":
+        if S["pid"] and S["pid"] != cand["id"]:
+            await p_delete(S["pid"])
+        S["pid"], S["known"], S["cand"] = cand["id"], cand, None
+    facts = {k: v for k, v in (facts or {}).items() if v}
+    if not facts:
+        return
+    if not S["pid"]:
+        S["pid"] = await p_new()
+    await p_apply(S["pid"], facts)
+    if facts.get("name") and not S["cand"] and not S["known"]:
+        S["cand"] = await p_find(facts["name"], facts.get("from"), S["pid"])
+
+
+def classify(t):
+    """Tell @chatbot's own system messages apart from what the partner typed."""
+    l = t.lower()
+    f = l.rfind("partner found") if "/next" in l else -1
+    e = l.rfind("your partner has stopped the chat")
+    if f != -1 or e != -1:
+        return "found" if f > e else "ended"
+    if re.match(r"^\s*looking for (an? )?[\w ]{1,20}\.\.\.\s*$", l) and S["mode"] != "chatting":
+        return "searching"
+    return None
+
+
+def reset_chat(mode):
+    S.update(mode=mode, hist=[], turns=0, pid=None, cand=None, known=None, offered=False, last=time.time())
+
+
+async def search(delay=(4, 8)):
+    await asyncio.sleep(random.uniform(*delay))
+    if S["paused"]:
+        return
+    reset_chat("searching")
+    await client.send_message(TARGET, SEARCH_TEXT)
+
+
+async def skip():
+    reset_chat("searching")
+    await client.send_message(TARGET, "/next")
+
+
+async def respond():
+    await asyncio.sleep(random.uniform(2.5, 4))
+    if S["mode"] != "chatting":
+        return
+    if MINOR.search("\n".join(t for r, t in S["hist"][-4:] if r == "user")):
+        return await skip()
+    try:
+        data = await ask(ANON + await context_note(), mk(S["hist"]))
+    except Exception as ex:
+        print("AI error:", ex)
+        return
+    if S["mode"] != "chatting":
+        return
+    try:
+        await learn(data.get("facts"), data.get("same_person", "unknown"))
+    except Exception as ex:
+        print("memory error:", ex)
+    reply, action = (data.get("reply") or "").strip(), data.get("action", "none")
+    can_share = S["offered"]  # an offer must have been made in an earlier reply
+    if data.get("offer_friend") and S["turns"] >= MIN_FRIEND_TURNS and not S["offered"]:
+        S["offered"] = True
+    if reply:
+        S["hist"].append(("assistant", reply))
+        S["turns"] += 1
+        await say(TARGET, reply)
+    if data.get("sticker"):
+        await send_sticker(TARGET, data["sticker"])
+    if action == "share_username" and can_share:
+        await asyncio.sleep(random.uniform(2, 4))
+        await client.send_message(TARGET, LINK_COMMAND)  # the chat bot sends them your profile link
+        if S["pid"]:
+            await p_apply(S["pid"], {"note": "agreed to be friends, sent profile link"})
+        action = "none"
+    elif action == "share_username":
+        action = "none"
+    elif action == "next":
+        await asyncio.sleep(random.uniform(1, 3))
+        await skip()
+
+
+@client.on(events.NewMessage(from_users=TARGET))
+async def on_bot(ev):
+    if S["paused"]:
+        return
+    text = describe(ev)
+    kind = classify(text)
+    S["last"] = time.time()
+    if kind == "found":
+        reset_chat("chatting")
+        await asyncio.sleep(random.uniform(2, 5))
+        greet = random.choice(["hii", "hey 👋", "hello!", "hi, how are you?", "heyy"])
+        S["hist"].append(("assistant", greet))
+        await say(TARGET, greet)
+    elif kind == "ended":
+        S["mode"] = "idle"
+        asyncio.create_task(search())
+    elif kind == "searching":
+        S["mode"] = "searching"
+    elif S["mode"] == "chatting" and text and not text.startswith("/"):
+        if S["task"] and not S["task"].done():
+            S["task"].cancel()
+        if LEAVE.match(text):
+            await say(TARGET, random.choice(["ok no worries, take care 🙂", "alright, bye! take care 🙂",
+                                             "sure, take care!"]))
+            return await skip()
+        S["hist"].append(("user", text))
+        if ev.message.sticker and not (len(S["hist"]) > 1 and S["hist"][-2][1].startswith("[sent a sticker")):
+            emoji = getattr(ev.message.file, "emoji", "") or ""
+            pending_text = len(S["hist"]) > 1 and S["hist"][-2][0] == "user"
+            S["hist"].append(("assistant", f"[sent a sticker {emoji}]"))
+            asyncio.create_task(send_sticker(TARGET, emoji or "😊"))  # reply to a sticker with a sticker
+            if pending_text:  # they also sent text just before: still answer it
+                S["task"] = asyncio.create_task(respond())
+            return
+        S["task"] = asyncio.create_task(respond())
+    elif "/search" in text and S["mode"] != "chatting":
+        asyncio.create_task(search())
+
+
+# ---------------- private chats (only people who messaged first) ----------------
+async def dm_note(c):
+    out = [f"Local time in Baguio: {(now() + timedelta(hours=8)).strftime('%A %H:%M')}"]
+    if not c["name"]:
+        out.append("Their name is unknown: ask for it.")
+    elif not c["name_ok"]:
+        out.append(f"Their name seems to be {c['name']} but is NOT confirmed yet: confirm it.")
+    else:
+        out.append(f"Confirmed name: {c['name']}.")
+    if c["location"] or c["likes"] or c["notes"]:
+        out.append("You know: " + desc({**c, "name": c["name"] or "?"}))
+    if c["name"]:
+        p = await p_find(c["name"], c["location"], None)
+        if p:
+            out.append("Possibly same as an anonymous-chat friend (don't assume, only if it comes up): " + desc(p))
+    return "\n\nContext:\n" + "\n".join(out)
+
+
+async def dm_apply(c, data):
+    facts = {k: v for k, v in (data.get("facts") or {}).items() if v}
+    if facts.get("name") and facts["name"] != c["name"]:
+        c["name_ok"] = False
+    merge(c, facts)
+    if data.get("name_confirmed") and c["name"]:
+        c["name_ok"] = True
+    if data.get("opt_out"):
+        c["opt_out"] = True
+
+
+async def dm_send(c, data):
+    reply = (data.get("reply") or "").strip()
+    if reply:
+        c["hist"].append(["assistant", reply])
+        await say(c["tg_id"], reply)
+    if data.get("sticker"):
+        await send_sticker(c["tg_id"], data["sticker"])
+    c["last_bot_at"] = now()
+
+
+async def dm_respond(tg_id):
+    c = await c_get(tg_id)
+    if not c or c["opt_out"]:
+        return
+    # reply at about the pace they reply to us (new contacts: a short human-like pause)
+    lat = c.get("lat") or 0
+    target = random.uniform(8, 15) if not lat else min(max(lat * random.uniform(0.6, 1.1), 5), DM_MAX_DELAY)
+    await asyncio.sleep(max(target - (time.time() - DMSTART.get(tg_id, time.time())), 3))
+    c = await c_get(tg_id)
+    if not c or c["opt_out"]:
+        return
+    DMSTART.pop(tg_id, None)
+    recent = "\n".join(t for r, t in c["hist"][-3:] if r == "user")
+    if MINOR.search(recent):
+        c["opt_out"] = True
+        await say(tg_id, "sorry, I only chat with people 18+ here. take care! 🙂")
+        c["hist"].append(["assistant", "(told them 18+ only)"])
+        return await c_save(c)
+    try:
+        data = await ask(DM + await dm_note(c), mk([tuple(h) for h in c["hist"]], "[private chat]"))
+    except Exception as ex:
+        return print("AI error:", ex)
+    await dm_apply(c, data)
+    await dm_send(c, data)
+    await c_save(c)
+
+
+@client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
+async def on_dm(ev):
+    if S["paused"]:
+        return
+    s = await ev.get_sender()
+    if not isinstance(s, User) or s.bot or s.id == 777000:
+        return
+    text = describe(ev)
+    if not text:
+        return
+    c = await c_get(s.id) or c_blank(s.id)
+    if c["opt_out"]:
+        return
+    if not c["hist"] or c["hist"][-1][0] == "assistant":  # a fresh reply from them
+        if c["hist"] and c["last_bot_at"] and not c["pending"]:  # (check-in replies don't count)
+            gap = min((now() - c["last_bot_at"]).total_seconds(), 6 * 3600)
+            c["lat"] = gap if not c.get("lat") else 0.7 * c["lat"] + 0.3 * gap
+        DMSTART[s.id] = time.time()
+    else:
+        DMSTART.setdefault(s.id, time.time())
+    c["hist"].append(["user", text])
+    c["last_user_at"], c["pending"] = now(), False
+    await c_save(c)
+    t = DMTASK.get(s.id)
+    if t and not t.done():
+        t.cancel()
+    DMTASK[s.id] = asyncio.create_task(dm_respond(s.id))
+
+
+async def checkins():  # only people who already messaged first; at most one unanswered check-in each
+    while True:
+        await asyncio.sleep(600)
+        h = (now() + timedelta(hours=8)).hour
+        if S["paused"] or not 9 <= h < 21:
+            continue
+        sent = 0
+        for c in await c_all():
+            last = max(c["last_user_at"], c["last_bot_at"] or c["last_user_at"])
+            if c["pending"] or (now() - last) < timedelta(days=CHECKIN_DAYS + random.random()):
+                continue
+            try:
+                days = int((now() - last).total_seconds() // 86400)
+                data = await ask(DM + await dm_note(c), mk(
+                    [tuple(x) for x in c["hist"]], "[private chat]",
+                    f"[system: it has been {days} days since you last talked. Write your short check-in.]"))
+                data["sticker"] = ""
+                await dm_send(c, data)
+                c["pending"] = True
+                await c_save(c)
+                sent += 1
+            except Exception as ex:
+                print("check-in failed", c["tg_id"], ex)
+            if sent >= 2:
+                break
+
+
+# ---------------- controls (Saved Messages) ----------------
+@client.on(events.NewMessage(chats="me"))
+async def on_me(ev):
+    t = (ev.raw_text or "").strip()
+    c = t.lower()
+    if c == "!pause":
+        S["paused"] = True
+        await client.send_message(TARGET, "/stop")
+        await client.send_message("me", "paused")
+    elif c == "!resume":
+        S["paused"] = False
+        await client.send_message("me", "resumed")
+        asyncio.create_task(search((1, 2)))
+    elif c == "!people":
+        rows = ([dict(r) for r in await pool.fetch("select * from people where name is not null "
+                "order by last_seen desc limit 15")] if pool else [r for r in MEM.values() if r["name"]][-15:])
+        await client.send_message("me", "\n".join(f"{r['id']}: {desc(r)}" for r in rows) or "nobody saved yet")
+    elif c == "!friends":
+        rows = await c_all()
+        await client.send_message("me", "\n".join(
+            f"{r['tg_id']}: {r['name'] or '?'}{'' if r['name_ok'] else ' (unconfirmed)'}" for r in rows) or "no DMs yet")
+    elif c.startswith("!forget "):
+        arg = t[8:].strip()
+        if arg.isdigit():
+            i = int(arg)
+            await p_delete(i)
+            if pool:
+                await pool.execute("delete from contacts where tg_id=$1", i)
+            MEMC.pop(i, None)
+        elif pool:
+            await pool.execute("delete from people where lower(name)=lower($1)", arg)
+            await pool.execute("delete from contacts where lower(name)=lower($1)", arg)
+        else:
+            for k in [k for k, v in MEM.items() if (v["name"] or "").lower() == arg.lower()]:
+                MEM.pop(k)
+            for k in [k for k, v in MEMC.items() if (v["name"] or "").lower() == arg.lower()]:
+                MEMC.pop(k)
+        await client.send_message("me", "forgotten")
+
+
+async def watchdog():
+    while True:
+        await asyncio.sleep(15)
+        if S["paused"]:
+            continue
+        idle = time.time() - S["last"]
+        if S["mode"] == "chatting" and (idle > IDLE_SECONDS or S["turns"] >= MAX_TURNS):
+            await skip()
+        elif S["mode"] in ("searching", "idle") and idle > 120:
+            asyncio.create_task(search((1, 3)))
+
+
+async def health(reader, writer):  # tiny HTTP reply so Render web services see an open port
+    await reader.read(1024)
+    writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    await writer.drain()
+    writer.close()
+
+
+async def main():
+    if os.environ.get("PORT"):
+        await asyncio.start_server(health, "0.0.0.0", int(os.environ["PORT"]))
+    await db_init()
+    await resolve_models()
+    await client.start()
+    await client.get_dialogs(limit=300)  # warms the entity cache so check-ins can reach saved contacts
+    await load_stickers()
+    print("running as", (await client.get_me()).username)
+    asyncio.create_task(watchdog())
+    asyncio.create_task(checkins())
+    for c in await c_all():  # answer DMs that were waiting when the bot restarted
+        if c["hist"] and c["hist"][-1][0] == "user":
+            DMSTART[c["tg_id"]] = time.time()
+            DMTASK[c["tg_id"]] = asyncio.create_task(dm_respond(c["tg_id"]))
+    await search((1, 3))
+    await client.run_until_disconnected()
+
+if __name__ == "__main__":
+    import sys, traceback
+    try:
+        sys.stdout.reconfigure(line_buffering=True)  # make logs show up immediately on Render
+    except Exception:
+        pass
+    try:
+        asyncio.run(main())
+    except BaseException:
+        traceback.print_exc()
+        sys.stderr.flush()
+        time.sleep(90)  # keep the error visible in the logs instead of instantly restarting
+        raise
